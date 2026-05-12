@@ -1,0 +1,36 @@
+# Sensitive configs
+**/config.yaml
+**/config.*.yaml
+!**/config.example.yaml
+**/.env
+**/.env.local
+**/.env.*
+!**/.env.example
+
+# Runtime / generated
+**/output/
+**/logs/
+*.log
+*.log.*
+*.pyc
+__pycache__/
+.venv/
+
+# Private client data (never in repo)
+**/clients/winson/
+**/clients/zhaojie/
+**/history.yaml
+**/corpus/
+
+# Backups
+codex-review-*.txt
+MIGRATION_PLAN.md
+*.bak
+*.bak-*
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

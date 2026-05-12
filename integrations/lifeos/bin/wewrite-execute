@@ -1,0 +1,157 @@
+#!/bin/bash
+# LifeOS WeWrite - Op2 审核同步 + 写作执行（10:00 首次检查 / 手动触发）
+# launchd 每日 10:00 触发；也可手动跑做积压消化
+#
+# 架构：调度模式（每篇独立 claude -p session，避免上下文累积导致质量漂移）
+# 流程：
+#   Phase 1 - 排期：调一次 claude -p 跑 Step A（候选区已采纳 → 写作计划）
+#   Phase 2 - 写作：bash 主循环每条「今日写作计划」待办记录启动一个独立 claude -p（B.9 单条模式）
+#   Phase 3 - 汇总：调一次 claude -p 发 Bot 汇总通知
+
+set -euo pipefail
+
+# === 配置加载（v3 BLOCKER #4 修复：fail-fast .env）===
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${WEWRITE_ENV:-$SCRIPT_DIR/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  source "$ENV_FILE" || { echo "ERROR: $ENV_FILE 加载失败" >&2; exit 1; }
+fi
+
+# 路径 + 模型默认值
+: "${LIFEOS_DIR:=$HOME/Workspace/lifeos}"
+: "${WEWRITE_LOG_DIR:=$HOME/.local/log/wewrite-automation}"
+: "${CLAUDE_SKILLS:=$HOME/.claude/skills}"
+: "${MODEL_WRITE:=claude-opus-4-7}"
+: "${MODEL_DISPATCH:=claude-sonnet-4-6}"
+: "${HTTP_PROXY:=http://127.0.0.1:7897}"
+: "${HTTPS_PROXY:=$HTTP_PROXY}"
+
+# 加载飞书配置（lark-cli 直接调用需要 WEWRITE_BASE_TOKEN / WEWRITE_TBL_PLAN）
+source "${CLAUDE_SKILLS}/wewrite-base/scripts/feishu_config.sh"
+
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export HTTP_PROXY HTTPS_PROXY
+export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"
+
+TODAY=$(date "+%Y-%m-%d")
+LOG_FILE="$WEWRITE_LOG_DIR/wewrite-execute-$TODAY.log"
+
+mkdir -p "$WEWRITE_LOG_DIR"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+run_claude() {
+    # $1 = prompt, $2 = model
+    cd "$LIFEOS_DIR" 2>/dev/null || cd "$HOME"
+    claude -p "$1" \
+        --model "$2" \
+        --permission-mode bypassPermissions \
+        --add-dir "$CLAUDE_SKILLS" \
+        --add-dir /tmp \
+        --no-session-persistence \
+        < /dev/null
+}
+
+log "========== WeWrite 写作执行启动（调度模式）=========="
+
+# === Phase 1: 排期同步 ===
+log "Phase 1 - 排期：扫候选区已采纳 → 写入今日写作计划"
+
+PHASE1_PROMPT='执行 wewrite-base skill 的 Op2 Step A（排期同步，幂等）。
+
+**只跑 Step A，不要进入 Step B**：
+- A.1 读候选区今日已采纳记录
+- A.2 读今日写作计划记录
+- A.3 按决策表创建/重置/跳过/熔断
+
+完成后用 100 字汇报：今日候选区已采纳 N 条、新建写作计划 X 条、重置 Y 条、熔断 Z 条。'
+
+run_claude "$PHASE1_PROMPT" "$MODEL_DISPATCH" >> "$LOG_FILE" 2>&1
+
+if [ $? -ne 0 ]; then
+    log "❌ Phase 1 排期失败，终止"
+    exit 1
+fi
+log "✓ Phase 1 排期完成"
+
+# === Phase 2: 列出待办 → 循环单篇 ===
+log "Phase 2 - 列出今日待办"
+
+# 今天 00:00 的毫秒时间戳
+TODAY_START_MS=$(($(date -j -v0H -v0M -v0S +%s) * 1000))
+
+# 列出今日「待写 / 写作中」记录的 plan_record_id
+PENDING_RAW=$(lark-cli base +record-list \
+    --base-token "$WEWRITE_BASE_TOKEN" \
+    --table-id "$WEWRITE_TBL_PLAN" \
+    --limit 200 2>&1)
+
+PENDING_IDS=$(echo "$PENDING_RAW" | jq -r --arg today "$TODAY" '
+    .data as $d |
+    # 动态建字段名 → index 映射（防止飞书 Base 加字段后顺序变化）
+    ([$d.fields | to_entries[]] | map({(.value): .key}) | add) as $f |
+    [range(0; $d.data | length) | {
+      rid: $d.record_id_list[.],
+      status: ($d.data[.][$f["写作状态"]][0] // "—"),
+      title: $d.data[.][$f["选题标题"]],
+      date_str: ($d.data[.][$f["计划日期"]] // "")
+    }] |
+    map(select((.date_str | startswith($today)) and (.status == "待写" or .status == "写作中"))) |
+    .[] | "\(.rid)|\(.title)"
+' 2>/dev/null)
+
+if [ -z "$PENDING_IDS" ]; then
+    log "无待写记录，直接跳到 Phase 3 汇总"
+else
+    PENDING_COUNT=$(echo "$PENDING_IDS" | wc -l | tr -d ' ')
+    log "✓ 待办列表：$PENDING_COUNT 条"
+
+    # === 循环每条：单篇独立 session ===
+    INDEX=0
+    SUCCESS_COUNT=0
+    FAIL_COUNT=0
+    while IFS='|' read -r PID TITLE; do
+        INDEX=$((INDEX + 1))
+        log "  [$INDEX/$PENDING_COUNT] 处理：$PID | $TITLE"
+
+        SINGLE_PROMPT="执行 wewrite-base skill 的 Op2 Step B.9（单条模式）。
+
+**目标记录**：plan_record_id = ${PID}
+
+**执行约束**：
+- 跳过 Step A 排期（已由调度方完成）
+- 跳过 B.0 待办列表查询
+- 严格只处理这一条记录的 B.1 - B.6 流程
+- 不发 B.5 / B.8 通知；失败时仍发 B.6 通知
+
+⚠️ **B.3 调用 wewrite 主管道时禁止跳过 Step 6.4 内文配图**。封面（6.2）生成完毕必须继续 6.4 生成 3-6 张内文配图（按 wewrite/references/visual-prompts.md 第二节）并写入 markdown。推送前自检 markdown 包含 ≥3 张 ![](xxx) 内嵌图引用——少于 3 张视为 Step 6 未完成。
+
+跑完即退出。完成后用 50 字汇报：标题 + 账号 + 状态（已推送草稿/发布失败）+ media_id + 内嵌图数量。"
+
+        if run_claude "$SINGLE_PROMPT" "$MODEL_WRITE" >> "$LOG_FILE" 2>&1; then
+            log "  [$INDEX/$PENDING_COUNT] ✓ 完成"
+            SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
+        else
+            log "  [$INDEX/$PENDING_COUNT] ✗ 失败（退出码 $?）"
+            FAIL_COUNT=$((FAIL_COUNT + 1))
+        fi
+    done <<< "$PENDING_IDS"
+
+    log "Phase 2 完成：成功 $SUCCESS_COUNT / 失败 $FAIL_COUNT"
+fi
+
+# === Phase 3: 汇总通知 ===
+log "Phase 3 - 发汇总通知"
+
+PHASE3_PROMPT="执行 wewrite-base skill 的 Op2 Step B.8（今日写作汇总通知）。
+
+读今日「今日写作计划」全部记录，按对应账号 + 写作状态分组，发飞书 Bot 汇总通知到 user_id ${WEWRITE_USER_OPEN_ID}。
+完成后用 50 字汇报通知发送结果。"
+
+run_claude "$PHASE3_PROMPT" "$MODEL_DISPATCH" >> "$LOG_FILE" 2>&1
+log "✓ Phase 3 汇总完成"
+
+log "========== WeWrite 写作执行结束 =========="
+exit 0

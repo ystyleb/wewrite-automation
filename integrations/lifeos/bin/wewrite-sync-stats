@@ -1,0 +1,59 @@
+#!/bin/bash
+# LifeOS WeWrite - Op3 数据复盘同步
+# launchd 每日 21:00 触发
+# 行为：拉取近 3 天文章数据 → 更新「文章总览」→ Bot 通知
+
+set -euo pipefail
+
+# === 配置加载（fail-fast .env）===
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${WEWRITE_ENV:-$SCRIPT_DIR/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  source "$ENV_FILE" || { echo "ERROR: $ENV_FILE 加载失败" >&2; exit 1; }
+fi
+
+: "${LIFEOS_DIR:=$HOME/Workspace/lifeos}"
+: "${WEWRITE_LOG_DIR:=$HOME/.local/log/wewrite-automation}"
+: "${CLAUDE_SKILLS:=$HOME/.claude/skills}"
+: "${MODEL_DISPATCH:=sonnet}"
+: "${HTTP_PROXY:=http://127.0.0.1:7897}"
+: "${HTTPS_PROXY:=$HTTP_PROXY}"
+
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export HTTP_PROXY HTTPS_PROXY
+export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"
+
+TODAY=$(date "+%Y-%m-%d")
+LOG_FILE="$WEWRITE_LOG_DIR/wewrite-sync-stats-$TODAY.log"
+
+mkdir -p "$WEWRITE_LOG_DIR"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+log "========== WeWrite 数据复盘同步启动 =========="
+
+PROMPT='执行 wewrite-base skill 的 Op3（数据复盘同步）。
+
+读取并严格按照 ~/.claude/skills/wewrite-base/SKILL.md 的 Op3 文档执行：拉取近 3 天数据 → 匹配「文章总览」 → 更新阅读/分享/点赞/阅读率 → Bot 通知。
+完成后用 200 字汇报：更新条数 + 异常。'
+
+cd "$LIFEOS_DIR" 2>/dev/null || cd "$HOME"
+
+if claude -p "$PROMPT" \
+    --model "$MODEL_DISPATCH" \
+    --permission-mode bypassPermissions \
+    --add-dir "$CLAUDE_SKILLS" \
+    --add-dir /tmp \
+    --no-session-persistence \
+    >> "$LOG_FILE" 2>&1; then
+    log "claude 执行成功"
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+    log "claude 执行失败，退出码: $EXIT_CODE"
+fi
+
+log "========== WeWrite 数据复盘同步结束 =========="
+exit "$EXIT_CODE"

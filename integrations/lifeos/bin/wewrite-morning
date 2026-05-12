@@ -1,0 +1,61 @@
+#!/bin/bash
+# LifeOS WeWrite - 晨间选题入库（Op1）
+# launchd 每日 07:28 触发，无需 Claude Code 进程在线
+# 行为：抓取 TOP 30 热点 → 写入飞书 Base 选题候选区 → 各账号 LLM 评分 → Bot 通知
+# 取代位置：原 Claude Code cron e8fbeef3（依赖 REPL 在线，2026-04-08 被删除后失效）
+
+set -euo pipefail
+
+# === 配置加载（v3 BLOCKER #4 修复：fail-fast .env）===
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${WEWRITE_ENV:-$SCRIPT_DIR/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  source "$ENV_FILE" || { echo "ERROR: $ENV_FILE 加载失败" >&2; exit 1; }
+fi
+
+# 路径默认值
+: "${LIFEOS_DIR:=$HOME/Workspace/lifeos}"
+: "${WEWRITE_LOG_DIR:=$HOME/.local/log/wewrite-automation}"
+: "${CLAUDE_SKILLS:=$HOME/.claude/skills}"
+: "${MODEL_DISPATCH:=sonnet}"
+: "${HTTP_PROXY:=http://127.0.0.1:7897}"
+: "${HTTPS_PROXY:=$HTTP_PROXY}"
+
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export HTTP_PROXY HTTPS_PROXY
+export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"
+
+TODAY=$(date "+%Y-%m-%d")
+LOG_FILE="$WEWRITE_LOG_DIR/wewrite-morning-$TODAY.log"
+
+mkdir -p "$WEWRITE_LOG_DIR"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+log "========== WeWrite 晨间选题入库启动 =========="
+
+PROMPT='执行 wewrite-base skill 的 Op1（晨间选题入库）。
+
+读取并严格按照 ~/.claude/skills/wewrite-base/SKILL.md 的 Op1 文档执行：抓取 TOP 30 热点 → 入库选题候选区 → 各账号 LLM 评分 → Bot 通知。常量、表 ID、状态选项、客户映射全部以 SKILL.md 为准，不要凭印象。
+完成后用 200 字汇报：热点池条数、各账号候选条数、有无异常。'
+
+cd "$LIFEOS_DIR" 2>/dev/null || cd "$HOME"   # LIFEOS_DIR 不存在时回 $HOME（OSS 用户）
+
+if claude -p "$PROMPT" \
+    --model "$MODEL_DISPATCH" \
+    --permission-mode bypassPermissions \
+    --add-dir "$CLAUDE_SKILLS" \
+    --add-dir /tmp \
+    --no-session-persistence \
+    >> "$LOG_FILE" 2>&1; then
+    log "claude 执行成功"
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+    log "claude 执行失败，退出码: $EXIT_CODE"
+fi
+
+log "========== WeWrite 晨间选题入库结束 =========="
+exit "$EXIT_CODE"

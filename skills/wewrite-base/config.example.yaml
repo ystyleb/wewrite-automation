@@ -1,0 +1,33 @@
+# wewrite-base 配置示例
+#
+# 1. 复制到 ~/.config/wewrite-automation/config.yaml
+#    mkdir -p ~/.config/wewrite-automation
+#    cp skills/wewrite-base/config.example.yaml ~/.config/wewrite-automation/config.yaml
+#
+# 2. 替换下面所有占位值
+#
+# 3. 通过 scripts/feishu_config.sh 加载，详见 docs/setup-feishu-base.md
+
+feishu:
+  # Base token 从多维表格 URL 提取：https://your-tenant.feishu.cn/base/{base_token}
+  base_token: "PExxxxxxxxxxxxx"
+
+  # 完整 Base URL（用于在 Bot 通知里给用户跳转链接）
+  base_url: "https://your-tenant.feishu.cn/base/PExxxxxxxxxxxxx"
+
+  # 同一个 Base 内的 4 张表（从 URL 的 table= 参数提取）
+  tables:
+    topic_candidates: "tblxxxxxxxxxxx"   # 选题候选区
+    daily_plan: "tblxxxxxxxxxxx"          # 今日写作计划
+    article_overview: "tblxxxxxxxxxxx"    # 文章总览
+    account_config: "tblxxxxxxxxxxx"      # 账号配置
+
+notify:
+  # 飞书 Bot 通知接收人 open_id（从 lark-cli contact +user-search 获取）
+  user_open_id: "ou_xxxxxxxxxxxxxxxxxx"
+
+# 账号映射：飞书 Base 中的"对应账号"字段值 → wewrite 主项目的 client slug
+# 用于在写作时把"AI文森说"映射到 ~/.claude/skills/wewrite/clients/winson/
+clients:
+  # AI文森说: winson
+  # 赵姐说事儿: zhaojie

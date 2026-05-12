@@ -1,0 +1,61 @@
+#!/bin/bash
+# LifeOS WeWrite - Op2 审核同步 + 写作执行（11:00 重试）
+# launchd 每日 11:00 触发
+# 行为：与 10:00 相同，但无已采纳时发送"今日跳过"最终通知
+
+set -euo pipefail
+
+# === 配置加载（fail-fast .env）===
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${WEWRITE_ENV:-$SCRIPT_DIR/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  source "$ENV_FILE" || { echo "ERROR: $ENV_FILE 加载失败" >&2; exit 1; }
+fi
+
+: "${LIFEOS_DIR:=$HOME/Workspace/lifeos}"
+: "${WEWRITE_LOG_DIR:=$HOME/.local/log/wewrite-automation}"
+: "${CLAUDE_SKILLS:=$HOME/.claude/skills}"
+: "${MODEL_WRITE:=claude-opus-4-7}"
+: "${HTTP_PROXY:=http://127.0.0.1:7897}"
+: "${HTTPS_PROXY:=$HTTP_PROXY}"
+
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export HTTP_PROXY HTTPS_PROXY
+export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY"
+
+TODAY=$(date "+%Y-%m-%d")
+LOG_FILE="$WEWRITE_LOG_DIR/wewrite-execute-retry-$TODAY.log"
+
+mkdir -p "$WEWRITE_LOG_DIR"
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+log "========== WeWrite 写作执行（重试检查）启动 =========="
+
+PROMPT='执行 wewrite-base skill 的 Op2（审核同步 + 写作执行，11:00 重试检查）。
+
+读取并严格按照 ~/.claude/skills/wewrite-base/SKILL.md 的 Op2 文档执行：Step A 排期同步（幂等） → Step B 写作执行（含中断恢复 + 失败重试 + 熔断逻辑）。
+注意：「今日写作计划」是真正的 work queue，写作进度看那张表的状态字段，不要凭旧文档凭印象操作。
+若 Step B.0 仍无可写项，按 SKILL.md 的"11:00 重试仍无"分支发最终通知"今日写作已跳过"。
+完成后用 200 字汇报：处理几篇、各自标题/账号/状态、有无异常或熔断记录。'
+
+cd "$LIFEOS_DIR" 2>/dev/null || cd "$HOME"
+
+if claude -p "$PROMPT" \
+    --model "$MODEL_WRITE" \
+    --permission-mode bypassPermissions \
+    --add-dir "$CLAUDE_SKILLS" \
+    --add-dir /tmp \
+    --no-session-persistence \
+    >> "$LOG_FILE" 2>&1; then
+    log "claude 执行成功"
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+    log "claude 执行失败，退出码: $EXIT_CODE"
+fi
+
+log "========== WeWrite 写作执行（重试检查）结束 =========="
+exit "$EXIT_CODE"
